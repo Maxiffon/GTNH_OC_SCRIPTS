@@ -9,7 +9,6 @@ local unicode = require("unicode")
 local WIDTH, HEIGHT = 160, 46
 local COLUMNS, ROWS = 24, 16
 local PAUSE_LIMIT = 45
-local letSmallScreen = (...) == "--preview"
 local scoreFile = "/home/arcade/snake.record"
 local color = {
   black = 0x090F1E, panel = 0x111E35, inner = 0x0C1628, line = 0x283C59,
@@ -19,54 +18,129 @@ local color = {
   tiles = {0x0B1527, 0x0E1B30}, dimTiles = {0x0B1423, 0x0D1728}
 }
 
+local preview, secondaryAddress = false, nil
+for _, arg in ipairs({...}) do
+  if arg == "--preview" then preview = true
+  elseif arg:match("^%-%-secondary=.+$") then secondaryAddress = arg:sub(13)
+  else io.stderr:write("Аркада: параметры: [--preview] [--secondary=адрес]\n"); return end
+end
 local gpu = component.gpu
-local screenAddress = gpu and gpu.getScreen()
-if not screenAddress then
-  io.stderr:write("Аркада: подключи экран к видеокарте.\n")
-  return
-end
-local screen = component.proxy(screenAddress)
-local screenWidth, screenHeight = screen.getAspectRatio()
-local maxWidth, maxHeight = gpu.maxResolution()
-local keypads = screen.getKeyboards()
-if maxWidth < WIDTH or maxHeight < HEIGHT or gpu.maxDepth() < 8 then
-  io.stderr:write("Аркада: нужны экран и видеокарта T3.\n")
-  return
-end
-if not letSmallScreen and (screenWidth ~= 5 or screenHeight ~= 3) then
-  io.stderr:write(("Аркада: нужен экран 5x3, сейчас %sx%s. Для пробы используй --preview.\n")
-    :format(screenWidth, screenHeight))
-  return
-end
-if #keypads == 0 then
-  io.stderr:write("Аркада: подключи клавиатуру к экрану.\n")
-  return
-end
+local primary = gpu and gpu.getScreen()
+if not primary then io.stderr:write("Аркада: подключи экран к видеокарте.\n"); return end
 
-local keyboards = {}
-for _, address in ipairs(keypads) do keyboards[address] = true end
-local oldWidth, oldHeight = gpu.getResolution()
-local oldDepth = gpu.getDepth()
-local oldForeground, oldForegroundPalette = gpu.getForeground()
-local oldBackground, oldBackgroundPalette = gpu.getBackground()
-local oldBlink = term.getCursorBlink()
+local display = {snap = {}, keyboards = {}, precise = {}, selected = nil}
 local fg, bg
-local paletteSlots, previousPalette = {}, {}
-
--- T3 maps dark RGB shades to a coarse fixed palette unless we select custom slots.
+local paletteSlots = {}
 local arcadePalette = {
   color.black, color.panel, color.inner, color.line, color.sky, color.white,
   color.muted, color.lime, color.green, color.tail, color.amber, color.coral,
   color.tiles[1], color.tiles[2], color.dimTiles[1], color.dimTiles[2]
 }
+for i, rgb in ipairs(arcadePalette) do paletteSlots[rgb] = i - 1 end
 
-local function installPalette()
-  for index, rgb in ipairs(arcadePalette) do
-    local slot = index - 1
-    previousPalette[slot] = gpu.getPaletteColor(slot)
-    gpu.setPaletteColor(slot, rgb)
-    paletteSlots[rgb] = slot
+function display.bind(address)
+  if display.selected == address and gpu.getScreen() == address then return end
+  -- A failed bind can leave the other player's screen bound. Never draw there.
+  display.selected, fg, bg = nil, nil, nil
+  local ok, reason = gpu.bind(address, false)
+  assert(ok, tostring(reason or "Экран отключён"))
+  display.selected = address
+end
+
+function display.inspect(address, isMain)
+  assert(address and (isMain or address ~= primary), "Нужны два разных экрана")
+  local s = assert(component.proxy(address), "Экран не найден")
+  assert(s.type == "screen" or component.type(address) == "screen", "Это не экран")
+  local w, h = s.getAspectRatio()
+  assert(preview or (w == 5 and h == 3), "Нужен экран 5x3 (или --preview)")
+  local ks = s.getKeyboards()
+  assert(#ks > 0, "Подключи клавиатуру к экрану")
+  if not isMain then
+    assert(#ks == 1 and display.mainKeyCount == 1, "Нужна одна клавиатура на сторону")
+    display.secondaryKey = ks[1]
+    for _, k in ipairs(ks) do assert(not display.keyboards[k], "У экранов общая клавиатура") end
   end
+  display.bind(address)
+  local mw, mh = gpu.maxResolution()
+  assert(mw >= WIDTH and mh >= HEIGHT and gpu.maxDepth() >= 8, "Нужны экран и видеокарта T3")
+  if isMain then
+    display.mainKeyCount, display.keyboards = #ks, {}
+    for _, k in ipairs(ks) do display.keyboards[k] = true end
+  end
+  display.precise[address] = s.isPrecise and s.isPrecise() or false
+end
+
+function display.install(address)
+  local s = display.snap[address]
+  if s and s.installed then return end
+  display.bind(address)
+  if not s then
+    s = {palette = {}}
+    s.w, s.h = gpu.getResolution()
+    if gpu.getViewport then s.vw, s.vh = gpu.getViewport() end
+    s.depth = gpu.getDepth()
+    s.fg, s.fgp = gpu.getForeground()
+    s.bg, s.bgp = gpu.getBackground()
+    if s.depth > 1 then
+      for i = 0, 15 do s.palette[i] = gpu.getPaletteColor(i) end
+    end
+    display.snap[address] = s
+  end
+  gpu.setDepth(8)
+  gpu.setResolution(WIDTH, HEIGHT)
+  if gpu.setViewport then gpu.setViewport(WIDTH, HEIGHT) end
+  local w, h = gpu.getResolution()
+  assert(w == WIDTH and h == HEIGHT and gpu.getDepth() == 8, "Не удалось включить 160x46, T3")
+  for i, rgb in ipairs(arcadePalette) do gpu.setPaletteColor(i - 1, rgb) end
+  s.installed = true
+  fg, bg = nil, nil
+end
+
+function display.restore(address)
+  local s = display.snap[address]
+  if not s then return end
+  s.installed = false
+  -- Keep the original snapshot if the component is temporarily unreachable.
+  -- Reconnection or shutdown can then retry without capturing the game palette.
+  if not pcall(display.bind, address) then return end
+  local restored = true
+  local function attempt(f,...)
+    local ok, value, reason = pcall(f,...)
+    if not ok or (value == nil and reason) then restored = false end
+  end
+  -- Clear private fleet information even when the previous resolution was identical.
+  attempt(gpu.setBackground, 0x000000); attempt(gpu.fill, 1, 1, WIDTH, HEIGHT, " ")
+  attempt(gpu.setDepth, s.depth)
+  attempt(gpu.setResolution, s.w, s.h)
+  if s.vw then attempt(gpu.setViewport, s.vw, s.vh) end
+  for i, rgb in pairs(s.palette) do attempt(gpu.setPaletteColor, i, rgb) end
+  attempt(gpu.setForeground, s.fg, s.fgp); attempt(gpu.setBackground, s.bg, s.bgp)
+  if restored then display.snap[address] = nil end
+  display.precise[address] = nil
+  fg, bg = nil, nil
+end
+
+local function readable(reason)
+  return (tostring(reason):match(":%d+: (.*)") or tostring(reason)):match("^[^\n]*")
+end
+
+function display.discover()
+  local candidate, count = nil, 0
+  for addr in component.list("screen", true) do
+    if addr ~= primary and (not secondaryAddress or addr == secondaryAddress) then
+      count, candidate = count + 1, addr
+    end
+  end
+  if count == 0 then
+    display.reason = secondaryAddress and "Указанный второй экран не найден" or "Подключи второй экран с клавиатурой"
+  elseif count > 1 then
+    display.reason = "Несколько экранов: укажи --secondary"
+  else
+    local ok, reason = pcall(function() display.inspect(candidate, false); display.install(candidate) end)
+    if ok then display.secondary, display.reason = candidate, nil
+    else display.restore(candidate); display.reason = readable(reason) end
+  end
+  display.bind(primary)
 end
 
 local function ink(foreground, background)
@@ -217,45 +291,68 @@ local function chrome(title, status)
   box(5, 43, 151, 1, color.panel)
 end
 
-local function drawLibrary()
-  chrome("ИГРЫ")
-  frame(5, 7, 101, 34, color.inner, color.sky)
-  local bands = {0x111F39, 0x142743, 0x193350, 0x1B3B58, 0x142841}
-  for index, shade in ipairs(bands) do
-    box(6, 8 + (index - 1) * 4, 99, 4, shade)
-  end
-  for index = 1, 25 do
-    local x, y = 8 + (index * 37) % 94, 9 + (index * 13) % 13
-    box(x, y, index % 5 == 0 and 2 or 1, 1, index % 3 == 0 and 0x497491 or 0x2B4D69)
-  end
-  for x = 7, 99, 4 do
-    local ridge = 23 - math.floor((x * 7) % 13 / 4)
-    box(x, ridge, 4, 29 - ridge, 0x111F33)
-  end
-  local trail = {
-    {16,23},{22,23},{28,23},{34,23},{34,20},{34,17},{40,17},{46,17},
-    {52,17},{52,20},{52,23},{58,23},{64,23},{70,23},{70,20},{70,17},{76,17},{82,17}
-  }
-  for _, point in ipairs(trail) do box(point[1] + 2, point[2] + 1, 6, 3, 0x091625) end
-  for index, point in ipairs(trail) do
-    box(point[1], point[2], 6, 3, index < 5 and color.tail or index < 14 and color.green or color.lime)
-  end
-  label(86, 17, "▪", color.black, color.lime)
-  box(93, 17, 4, 2, color.amber)
-  label(94, 17, "▀", color.white, color.amber)
-  box(6, 29, 99, 11, 0x0D192B)
-  box(11, 30, 12, 1, color.sky)
-  pixelText(11, 32, "ЗМЕЙКА", color.white, 0x0D192B, 2)
+local selected, menuHint = 1, nil
+local cards = {{x=5, y=8, w=74, h=29}, {x=82, y=8, w=74, h=29}}
+local function inside(x, y, r)
+  return x >= r.x and y >= r.y and x < r.x + r.w and y < r.y + r.h
+end
 
-  frame(111, 7, 45, 34, color.panel, color.line)
-  label(115, 10, "ЗМЕЙКА", color.white, color.panel)
-  label(115, 12, "Собирай еду, уворачивайся", color.muted, color.panel)
-  label(115, 13, "от стен и собственного хвоста.", color.muted, color.panel)
-  box(115, 15, 37, 1, color.line)
-  label(115, 17, "РЕКОРД АВТОМАТА", color.muted, color.panel)
-  pixelText(115, 19, ("%02d"):format(best), color.lime, color.panel, 2)
-  button(115, 34, 37, "ENTER", "ИГРАТЬ", color.sky)
-  keycap(5, 45, "Enter", "Начать партию")
+local function drawLibrary()
+  display.bind(primary)
+  chrome("АРКАДА   /   БИБЛИОТЕКА", "ВЫБОР ИГРЫ")
+  for i, card in ipairs(cards) do
+    local x = card.x
+    local accent = i == 1 and color.lime or color.sky
+    frame(x, card.y, card.w, card.h, color.panel, selected == i and accent or color.line)
+    box(x+1, 9, 72, 17, color.inner)
+    if i == 1 then
+      for n = 0, 12 do box(x+6+(n*17)%63, 11+(n*5)%12, 1, 1, color.line) end
+      box(x+9, 20, 19, 2, color.tail); box(x+25, 16, 4, 6, color.green)
+      box(x+25, 15, 20, 2, color.green); box(x+42, 15, 4, 5, color.lime)
+      box(x+42, 18, 12, 2, color.lime); label(x+52,18,"▪",color.black,color.lime)
+      label(x+60,18,"▄▀",color.amber,color.inner)
+    else
+      label(x+8,12,"·            ·                  ·",color.muted,color.inner)
+      box(x+52,12,8,2,color.amber); box(x+20,16,6,2,color.line)
+      box(x+30,14,2,5,color.muted); box(x+32,15,7,1,color.sky)
+      box(x+22,18,22,2,color.muted); box(x+14,20,36,1,color.sky)
+      box(x+16,21,32,1,color.sky); box(x+19,22,26,1,color.line)
+      label(x+8,24,"~      ~~       ~       ~~       ~       ~~       ~",color.sky,color.inner)
+    end
+    label(x+4, 28, i == 1 and "01  /  ЗМЕЙКА" or "02  /  МОРСКОЙ БОЙ", color.white, color.panel)
+    label(x+4, 30, i == 1 and "Собирай еду и не задевай хвост." or "Два капитана. Два экрана. Один флот на каждого.", color.muted, color.panel)
+    if i == 1 then
+      pixelText(x+50,28,("%02d"):format(best),color.lime,color.panel,1)
+      label(x+50,33,"РЕКОРД",color.muted,color.panel)
+    end
+    label(x+4, 33, i == 1 and "1 ИГРОК   /   24×16"
+      or display.secondary and "2 ИГРОКА   /   ЭКРАНЫ ГОТОВЫ" or unicode.sub(display.reason or "Нет второго экрана",1,63),
+      i == 2 and not display.secondary and color.amber or accent, color.panel)
+  end
+  label(6,39,menuHint or (selected == 1 and "ЗМЕЙКА  /  Стрелки или WASD во время игры."
+    or "МОРСКОЙ БОЙ  /  После запуска управление только мышью."), color.muted)
+  keycap(5,45,"← →","Выбор"); keycap(37,45,"Enter / ЛКМ","Открыть"); if menuHint then keycap(87,45,"Q","Назад") end
+end
+
+local function waiting()
+  chrome("АРКАДА   /   ВТОРОЙ ЭКРАН", "ОЖИДАНИЕ")
+  frame(30,14,100,18,color.panel,color.line)
+  label(37,20,"МОРСКОЙ БОЙ",color.sky,color.panel)
+  label(37,24,"Выбери «Морской бой» в библиотеке на первом экране.",color.white,color.panel)
+end
+
+-- Bound calls can fail on a disappearing wall. Do not retry its draw on another screen.
+local function onSecond(draw)
+  local addr = display.secondary
+  if not addr then return false end
+  local ok, reason = pcall(function() display.bind(addr); draw() end)
+  if not ok then
+    display.selected = nil
+    display.restore(addr)
+    display.secondary, display.reason = nil, "Второй экран недоступен: " .. readable(reason)
+  end
+  display.bind(primary)
+  return ok
 end
 
 local function cellId(x, y)
@@ -281,16 +378,16 @@ local function cell(x, y, kind, dim)
   local tiles = dim and color.dimTiles or color.tiles
   local empty = tiles[(x + y) % 2 + 1]
   if kind == "food" then
-    local shade = dim and 0x896C4C or color.amber
-    local shine = dim and 0xB99D70 or color.white
+    local shade = dim and color.muted or color.amber
+    local shine = dim and color.muted or color.white
     label(px, py, " ▀▀ ", shade, empty)
     label(px, py + 1, "▀██▀", shade, empty)
     label(px + 1, py, "▀", shine, empty)
   elseif kind then
     local shade = kind == "hit" and color.coral
-      or kind == "head" and (dim and 0x749850 or color.lime)
-      or (dim and 0x35583C or color.green)
-    local highlight = dim and shade or (kind == "head" and 0xE4FFA0 or 0xABEA76)
+      or kind == "head" and (dim and color.tail or color.lime)
+      or (dim and color.line or color.green)
+    local highlight = dim and shade or (kind == "head" and color.white or color.lime)
     box(px, py, 4, 2, shade)
     label(px, py, "▀▀▀▀", highlight, shade)
     if kind == "head" or kind == "hit" then
@@ -349,8 +446,8 @@ local function drawRound(now)
     label(7, 7 + y * 2, strip, tiles[2], tiles[1])
   end
   for _, x in ipairs({7, 101}) do
-    label(x, 8, "▀▀", 0x416283, tiles[x == 7 and 1 or 2])
-    label(x, 39, "▄▄", 0x416283, tiles[x == 7 and 2 or 1])
+    label(x, 8, "▀▀", color.line, tiles[x == 7 and 1 or 2])
+    label(x, 39, "▄▄", color.line, tiles[x == 7 and 2 or 1])
   end
   if round.food then cell(round.food.x, round.food.y, "food", dim) end
   for index = #round.body, 1, -1 do
@@ -427,6 +524,7 @@ end
 local function showLibrary()
   saveScore()
   view, round = "menu", nil
+  onSecond(waiting)
   drawLibrary()
 end
 
@@ -486,10 +584,334 @@ local directions = {
 }
 local held = {}
 
+-- Battleship: a board stores only its owner's ships and the shots received.
+-- The target renderer reads a ship only after a hit; empty water and intact ships
+-- are indistinguishable on the opponent's display.
+local sea = {idle = 300}
+do
+  local fleet = {4,3,3,2,2,2,1,1,1,1}
+  local letters = {"А","Б","В","Г","Д","Е","Ж","З","И","К"}
+  local boards = {{x=9,y=12,w=60,h=20}, {x=87,y=12,w=60,h=20}}
+  local buttons = {
+    first={x=7,y=37,w=24,h=3}, place={x=34,y=37,w=24,h=3},
+    undo={x=61,y=37,w=24,h=3}, clear={x=88,y=37,w=24,h=3},
+    auto={x=115,y=37,w=18,h=3}, ready={x=136,y=37,w=18,h=3},
+    exit={x=130,y=43,w=25,h=3}
+  }
+  local function id(x,y) return (y-1)*10+x end
+  local function coord(p) return p and (letters[p.x] .. p.y) or "—" end
+  local function inGrid(x,y) return x>=1 and x<=10 and y>=1 and y<=10 end
+  local function clicked(x,y,g)
+    if inside(x,y,g) then return {x=1+math.floor((x-g.x)/6), y=1+math.floor((y-g.y)/2)} end
+  end
+  local function board()
+    return {ships={}, cells={}, shots={}, left=0}
+  end
+  local function seat(name)
+    return {name=name, field=board(), vertical=false, msg=nil}
+  end
+  local function reset(names)
+    sea.seats = {seat(names and names[1]), seat(names and names[2])}
+    sea.cache = {{}, {}}
+    sea.phase, sea.turn, sea.winner = names and "setup" or "join", nil, nil
+    sea.deadline = computer.uptime() + sea.idle
+  end
+  local function fits(b,x,y,n,v)
+    if not n or not inGrid(x,y) or not inGrid(x+(v and 0 or n-1),y+(v and n-1 or 0)) then return false end
+    for j=0,n-1 do
+      local cx, cy = x+(v and 0 or j), y+(v and j or 0)
+      for yy=math.max(1,cy-1),math.min(10,cy+1) do
+        for xx=math.max(1,cx-1),math.min(10,cx+1) do
+          if b.cells[id(xx,yy)] then return false end
+        end
+      end
+    end
+    return true
+  end
+  local function place(b,x,y,v)
+    local n = fleet[#b.ships+1]
+    if not fits(b,x,y,n,v) then return false end
+    local ship = {parts={}, hits=0}
+    for j=0,n-1 do
+      local k = id(x+(v and 0 or j),y+(v and j or 0))
+      b.cells[k], ship.parts[#ship.parts+1] = ship, k
+    end
+    b.ships[#b.ships+1], b.left = ship, b.left+n
+    return true
+  end
+  local function undo(b)
+    local ship = table.remove(b.ships)
+    if ship then
+      for _,k in ipairs(ship.parts) do b.cells[k]=nil end
+      b.left=b.left-#ship.parts
+    end
+  end
+  local function randomFleet()
+    for attempt=1,8 do
+      local b=board()
+      for _=1,#fleet do
+        for try=1,70 do
+          if place(b,math.random(10),math.random(10),math.random(2)==1) then break end
+        end
+      end
+      if #b.ships==#fleet then return b end
+    end
+    -- Bounded fallback. Never leave the player with an incomplete fleet.
+    local b=board()
+    for _,p in ipairs({{1,1},{6,1},{1,3},{5,3},{8,3},{1,5},{10,1},{4,5},{6,5},{8,5}}) do
+      assert(place(b,p[1],p[2],false))
+    end
+    return b
+  end
+  local function controls(i)
+    local s, other = sea.seats[i], sea.seats[3-i]
+    local a = {}
+    local function add(k,txt,enabled) a[k] = {txt, enabled~=false} end
+    add("exit","В БИБЛИОТЕКУ",s.name~=nil or not other.name)
+    if sea.phase=="join" then
+      add("first",s.name and "МЕСТО ЗАНЯТО" or "ЗАНЯТЬ МЕСТО",not s.name)
+    elseif sea.phase=="setup" then
+      local editing = not s.ready
+      add("first",s.vertical and "ПОВОРОТ: ВЕРТ." or "ПОВОРОТ: ГОР.",editing and #s.field.ships<#fleet)
+      add("place","ПОСТАВИТЬ",editing and s.pick~=nil and #s.field.ships<#fleet)
+      add("undo","ОТМЕНИТЬ",editing and #s.field.ships>0)
+      add("clear","ОЧИСТИТЬ",editing and #s.field.ships>0)
+      add("auto","АВТО",editing)
+      add("ready",s.ready and "ИЗМЕНИТЬ" or "ГОТОВ",#s.field.ships==#fleet)
+    elseif sea.phase=="armed" then add("first","НАЧАТЬ БОЙ")
+    elseif sea.phase=="battle" then
+      add("first","ОГОНЬ: " .. coord(s.aim),sea.turn==i and s.aim~=nil)
+    elseif sea.phase=="result" then add("first",s.again and "ВЫ ГОТОВЫ" or "РЕВАНШ",not s.again) end
+    return a
+  end
+  local function status(i)
+    local s, o = sea.seats[i], sea.seats[3-i]
+    if sea.phase=="join" then return s.name and "ОЖИДАНИЕ ВТОРОГО КАПИТАНА" or "СВОБОДНОЕ МЕСТО" end
+    if sea.phase=="setup" then
+      return s.ready and "ФЛОТ ГОТОВ  /  ОЖИДАНИЕ" or
+        ("РАССТАНОВКА  /  КОРАБЛИ: %d ИЗ 10"):format(#s.field.ships)
+    end
+    if sea.phase=="armed" then return "ОБА ФЛОТА ГОТОВЫ" end
+    if sea.phase=="result" then return sea.winner==i and "ПОБЕДА" or "ПОРАЖЕНИЕ" end
+    return sea.turn==i and "ВАШ ХОД" or "ХОД СОПЕРНИКА"
+  end
+  local function help(i)
+    local s = sea.seats[i]
+    if s.msg then return s.msg end
+    if sea.phase=="join" then return "Нажми «Занять место» на своём экране. Нужны два разных игрока." end
+    if sea.phase=="setup" then
+      local n=fleet[#s.field.ships+1]
+      return s.ready and "Твой флот готов. Соперник заканчивает расстановку."
+        or (n and ("Следующий корабль: %d пал.  /  ЛКМ на своём поле: примерить."):format(n)
+        or "Все корабли на поле. Нажми «Готов».")
+    end
+    if sea.phase=="armed" then return "Всё готово. Нажми «Начать бой»." end
+    if sea.phase=="result" then return "Все палубы поражены. Для реванша нужны оба капитана." end
+    return sea.turn==i and "Выбери клетку на поле справа и подтверди кнопкой «Огонь»." or "Ожидай выстрела соперника."
+  end
+  local marks = {
+    water={"  ·  │",color.muted,color.inner}, ship={"  ■  │",color.lime,color.inner},
+    miss={"  o  │",color.sky,color.inner}, hit={"  ×  │",color.coral,color.inner},
+    sunk={"  #  │",color.black,color.coral}, preview={"  +  │",color.black,color.lime},
+    invalid={"  !  │",color.black,color.amber}, target={" [○] │",color.white,color.line}
+  }
+  local function line(x,y,w,txt,fgc,bgc)
+    -- Clear the complete field, including any previous longer text.
+    txt=unicode.sub(txt,1,w)
+    label(x,y,txt .. string.rep(" ",math.max(0,w-unicode.len(txt))),fgc,bgc)
+  end
+  local function scaffold(i)
+    chrome("МОРСКОЙ БОЙ   /   КАПИТАН 0"..i)
+    for n,g in ipairs(boards) do
+      frame(g.x-4,7,70,26,color.inner,color.line)
+      label(g.x,8,n==1 and "СВОЙ ФЛОТ" or "МОИ ВЫСТРЕЛЫ",color.sky,color.inner)
+      local heads={}
+      for k=1,10 do heads[k]="  "..letters[k].."   " end
+      label(g.x,10,table.concat(heads),color.muted,color.inner)
+      for y=1,10 do
+        local py=g.y+2*(y-1)
+        label(g.x-3,py,("%2d"):format(y),color.muted,color.inner)
+        label(g.x,py,string.rep(marks.water[1],10),color.muted,color.inner)
+        label(g.x,py+1,string.rep("     │",10),color.line,color.inner)
+      end
+    end
+    label(6,41,"■ корабль    + примерка    ! нельзя    o мимо    × попадание    # потоплен",color.muted)
+    label(6,44,"ЛКМ  /  Бездействие 5 минут: возврат в библиотеку.",color.muted)
+  end
+  local function render(i)
+    local c, s, o = sea.cache[i], sea.seats[i], sea.seats[3-i]
+    if not c.init then scaffold(i); c.init=true end
+    local function cached(k,val,write)
+      if c[k]~=val then write(); c[k]=val end
+    end
+    local st = status(i)
+    cached("status",st,function() line(8,4,87,st,color.white,color.black) end)
+    local names = (s.name or "МЕСТО "..i) .. "   /   " .. (o.name or "НЕТ СОПЕРНИКА")
+    cached("names",names,function() line(95,4,61,names,color.muted,color.black) end)
+    local info=help(i)
+    cached("info",info,function() line(6,34,148,info,color.white,color.black) end)
+    local ps={}
+    if sea.phase=="setup" and not s.ready and s.pick then
+      local n=fleet[#s.field.ships+1]
+      if n then
+        local k=fits(s.field,s.pick.x,s.pick.y,n,s.vertical) and "preview" or "invalid"
+        for j=0,n-1 do
+          local x,y=s.pick.x+(s.vertical and 0 or j),s.pick.y+(s.vertical and j or 0)
+          if inGrid(x,y) then ps[id(x,y)]=k end
+        end
+      end
+    end
+    for side,g in ipairs(boards) do
+      local own=side==1
+      local b=own and s.field or o.field
+      for y=1,10 do for x=1,10 do
+        local k=id(x,y)
+        local m="water"
+        if b.shots[k] then
+          local ship=b.cells[k]
+          m=not ship and "miss" or (ship.hits==#ship.parts and "sunk" or "hit")
+        elseif own then
+          m=ps[k] or (b.cells[k] and "ship" or "water")
+        elseif sea.phase=="battle" and s.aim and x==s.aim.x and y==s.aim.y then m="target" end
+        local slot=(side-1)*100+k
+        if (c[slot] or "water")~=m then
+          local v=marks[m]
+          label(g.x+(x-1)*6,g.y+(y-1)*2,v[1],v[2],v[3])
+          c[slot]=m
+        end
+      end end
+    end
+    local actions=controls(i)
+    for k,r in pairs(buttons) do
+      local a=actions[k]
+      local tag=a and (a[1] .. (a[2] and "1" or "0")) or ""
+      cached(k,tag,function()
+        local bgc=a and (a[2] and (k=="exit" and color.panel or color.sky) or color.inner) or color.black
+        box(r.x,r.y,r.w,r.h,bgc)
+        if a then label(r.x+1,r.y+1,a[1],a[2] and (k=="exit" and color.white or color.black) or color.muted,bgc) end
+      end)
+    end
+  end
+  local function draw()
+    display.bind(primary)
+    render(1)
+    if not onSecond(function() render(2) end) then
+      menuHint = "Матч закрыт: второй экран недоступен."
+      sea.seats,sea.cache=nil,nil
+      showLibrary()
+    end
+  end
+  function sea.open()
+    reset()
+    view="sea"
+    draw()
+  end
+  function sea.close(reason)
+    sea.seats,sea.cache=nil,nil
+    menuHint=reason
+    showLibrary()
+  end
+  local function fire(i)
+    local s, o = sea.seats[i], sea.seats[3-i]
+    if sea.turn~=i or not s.aim then return false end
+    local k=id(s.aim.x,s.aim.y)
+    if o.field.shots[k] then return false end
+    local at=coord(s.aim)
+    s.aim=nil
+    o.field.shots[k]=true
+    local ship=o.field.cells[k]
+    local result
+    if ship then
+      ship.hits, o.field.left=ship.hits+1,o.field.left-1
+      result=ship.hits==#ship.parts and "потоплен" or "попадание"
+    else
+      result="мимо"; sea.turn=3-i
+    end
+    s.msg="Твой выстрел: "..at.." / "..result.."."
+    o.msg="Выстрел соперника: "..at.." / "..result.."."
+    if o.field.left==0 then
+      sea.phase,sea.winner="result",i
+      s.msg="Победа! Последний корабль потоплен: "..at.."."
+      o.msg="Поражение. Последний корабль потоплен: "..at.."."
+    end
+    return true
+  end
+  function sea.touch(address,x,y,name)
+    local i=address==primary and 1 or address==display.secondary and 2 or nil
+    if not i or not name then return end
+    local s,o=sea.seats[i],sea.seats[3-i]
+    if s.name and name~=s.name then return end
+    local k
+    for action,r in pairs(buttons) do if inside(x,y,r) then k=action; break end end
+    local action=k and controls(i)[k]
+    if k and (not action or not action[2]) then return end
+    if k=="exit" then
+      sea.close("Матч закрыт. Можно выбрать другую игру."); return
+    elseif sea.phase=="join" and k=="first" then
+      if o.name==name then return end
+      s.name=name
+      if o.name then sea.phase="setup" end
+    elseif not s.name then return
+    elseif sea.phase=="setup" then
+      if k=="ready" then s.ready=not s.ready; s.pick=nil
+      elseif s.ready then return
+      elseif k=="first" then s.vertical=not s.vertical
+      elseif k=="place" then
+        if not place(s.field,s.pick.x,s.pick.y,s.vertical) then
+          s.msg="Нельзя поставить: проверь край поля и зазор вокруг других кораблей."
+          draw(); return
+        end
+        s.pick=nil
+      elseif k=="undo" then undo(s.field); s.pick=nil
+      elseif k=="clear" then s.field=board(); s.pick=nil
+      elseif k=="auto" then s.field=randomFleet(); s.pick=nil
+      else
+        local p=clicked(x,y,boards[1])
+        if not p or #s.field.ships>=#fleet then return end
+        s.pick=p
+      end
+      s.msg=nil
+      if s.ready and o.ready then sea.phase="armed" end
+    elseif sea.phase=="armed" and k=="first" then
+      sea.phase,sea.turn="battle",1
+      s.msg,o.msg=nil,nil
+    elseif sea.phase=="battle" and sea.turn==i then
+      if k=="first" then if not fire(i) then return end
+      else
+        local p=clicked(x,y,boards[2])
+        if not p then return end
+        if o.field.shots[id(p.x,p.y)] then
+          s.aim=nil; s.msg="По этой клетке уже стреляли."
+        else s.aim=p; s.msg="Цель: "..coord(p)..". Подтверди выстрел." end
+      end
+    elseif sea.phase=="result" and k=="first" then
+      s.again=true
+      if o.again then reset({sea.seats[1].name,sea.seats[2].name}) end
+    else return end
+    sea.deadline=computer.uptime()+sea.idle
+    draw()
+  end
+end
+
+local function launch(player,now)
+  menuHint=nil
+  if selected==1 then begin(player,now)
+  elseif display.secondary then sea.open()
+  else menuHint="Морской бой недоступен. "..unicode.sub(display.reason or "Нет второго экрана",1,95); drawLibrary() end
+end
+
 local function input(code, player, repeated, now)
-  if view == "menu" or view == "result" then
-    if code == key.enter and not repeated then begin(player, now)
-    elseif view == "result" and code == key.q and not repeated then showLibrary() end
+  if view=="sea" then return end
+  if view=="menu" then
+    if code==key.enter and not repeated then launch(player,now)
+    elseif code==key.left or code==key.a or code==key.right or code==key.d then
+      local dest=(code==key.left or code==key.a) and 1 or 2
+      if dest~=selected or menuHint then selected,menuHint=dest,nil; drawLibrary() end
+    elseif code==key.q and not repeated then selected,menuHint=1,nil; drawLibrary() end
+    return
+  elseif view=="result" then
+    if code==key.enter and not repeated then begin(player,now)
+    elseif code==key.q and not repeated then showLibrary() end
     return
   end
   if player ~= round.owner then return end
@@ -508,56 +930,99 @@ local function input(code, player, repeated, now)
     end
   elseif view == "playing" and not round.turn then
     local direction = directions[code]
-    if direction and direction[1] * round.dx + direction[2] * round.dy == 0 then
-      round.turn = direction
+    if direction and direction[1] * round.dx + direction[2] * round.dy == 0 then round.turn = direction end
+  end
+end
+
+local function touch(address,x,y,button,player,now)
+  if button~=0 or type(x)~="number" or type(y)~="number" or (address~=primary and address~=display.secondary) then return end
+  if display.precise[address] then x,y=math.floor(x)+1, math.floor(y)+1 end
+  if x~=math.floor(x) or y~=math.floor(y) or x<1 or y<1 or x>WIDTH or y>HEIGHT then return end
+  if type(player)~="string" or player=="" then player=nil end
+  if view=="menu" and address==primary then
+    for i,r in ipairs(cards) do
+      if inside(x,y,r) then selected=i; launch(player or "Игрок",now); return end
+    end
+  elseif view=="sea" then sea.touch(address,x,y,player) end
+end
+
+local function topology(removed,address,kind)
+  if kind~="screen" and kind~="keyboard" then return end
+  if removed and address==primary then error("Основной экран отключён",0) end
+  local lost=removed and (address==display.secondary or address==display.secondaryKey)
+  if lost or not display.secondary or (kind=="keyboard" and removed and display.keyboards[address]) then
+    local before=display.secondary
+    if before then display.restore(before) end
+    display.secondary,display.secondaryKey=nil,nil
+    display.selected=nil
+    display.inspect(primary,true)
+    display.discover()
+    if view=="sea" and (lost or before~=display.secondary) then
+      sea.close("Состав экранов изменился. Матч закрыт.")
+    else
+      onSecond(waiting)
+      if view=="menu" then drawLibrary() end
     end
   end
 end
 
+local oldBlink, oldBuffer, cursorX, cursorY
 local function run()
-  gpu.setDepth(8)
-  installPalette()
-  gpu.setResolution(WIDTH, HEIGHT)
+  if term.getCursor then cursorX,cursorY=term.getCursor() end
+  oldBlink=term.getCursorBlink()
   term.setCursorBlink(false)
-  math.randomseed(math.floor(computer.uptime() * 1000))
+  if gpu.getActiveBuffer and gpu.setActiveBuffer then
+    oldBuffer=gpu.getActiveBuffer()
+    if oldBuffer~=0 then gpu.setActiveBuffer(0) end
+  end
+  display.inspect(primary,true)
+  display.install(primary)
+  display.discover()
+  math.randomseed(math.floor(computer.uptime()*1000))
+  onSecond(waiting)
   drawLibrary()
   while true do
-    local now = computer.uptime()
-    local timeout = view == "playing" and math.max(0, nextStep - now)
-      or view == "paused" and math.min(0.25, math.max(0, pauseUntil - now)) or nil
-    local name, address, _, code, username = event.pull(timeout)
-    now = computer.uptime()
-    if name == "interrupted" then return end
-    if (name == "key_down" or name == "key_up") and keyboards[address] and code then
-      local player = type(username) == "string" and username or "Игрок"
-      local id = address .. ":" .. player .. ":" .. code
-      if name == "key_up" then
-        held[id] = nil
+    local now=computer.uptime()
+    local timeout=view=="playing" and math.max(0,nextStep-now)
+      or view=="paused" and math.min(0.25,math.max(0,pauseUntil-now))
+      or view=="sea" and math.max(0,sea.deadline-now) or nil
+    local name,address,a,b,c,d=event.pull(timeout)
+    now=computer.uptime()
+    if name=="interrupted" then return end
+    if name=="component_added" or name=="component_removed" then
+      topology(name=="component_removed",address,a)
+    elseif view=="sea" and now>=sea.deadline then
+      sea.close("Матч закрыт после 5 минут бездействия.")
+    elseif name=="touch" then touch(address,a,b,c,d,now)
+    elseif (name=="key_down" or name=="key_up") and display.keyboards[address] and b then
+      local player=type(c)=="string" and c~="" and c or "Игрок"
+      local id=address..":"..player..":"..b
+      if name=="key_up" then held[id]=nil
       else
-        local repeated = held[id] and now - held[id] < 0.8
-        if code == key.enter or code == key.p or code == key.q then held[id] = now end
-        input(code, player, repeated, now)
+        local repeated=held[id] and now-held[id]<0.8
+        if b==key.enter or b==key.p or b==key.q then held[id]=now end
+        input(b,player,repeated,now)
       end
     end
-    now = computer.uptime()
-    if view == "playing" then
-      if now >= nextStep then step(now) end
-      if view == "playing" then drawClock(computer.uptime()) end
-    elseif view == "paused" then
-      if now >= pauseUntil then showLibrary() else drawPauseTimer(now) end
+    now=computer.uptime()
+    if view=="playing" then
+      if now>=nextStep then step(now) end
+      if view=="playing" then drawClock(computer.uptime()) end
+    elseif view=="paused" then
+      if now>=pauseUntil then showLibrary() else drawPauseTimer(now) end
     end
   end
 end
 
-local okay, reason = xpcall(run, debug.traceback)
+local okay, reason=xpcall(run,debug.traceback)
 pcall(saveScore)
-pcall(function()
-  for slot, rgb in pairs(previousPalette) do gpu.setPaletteColor(slot, rgb) end
-  gpu.setDepth(oldDepth)
-  gpu.setResolution(oldWidth, oldHeight)
-  gpu.setForeground(oldForeground, oldForegroundPalette)
-  gpu.setBackground(oldBackground, oldBackgroundPalette)
-  term.setCursorBlink(oldBlink)
-  term.write("\27[2J\27[H")
-end)
-if not okay then io.stderr:write("Аркада: " .. tostring(reason) .. "\n") end
+-- Restore each reachable display independently; a dead wall cannot prevent the
+-- console, selected buffer, cursor or the remaining wall from being restored.
+for addr in pairs(display.snap) do if addr~=primary then display.restore(addr) end end
+display.restore(primary)
+display.selected=nil
+pcall(display.bind,primary)
+if oldBuffer~=nil and gpu.setActiveBuffer then pcall(gpu.setActiveBuffer,oldBuffer) end
+if oldBlink~=nil then pcall(term.setCursorBlink,oldBlink) end
+if cursorX then pcall(term.setCursor,cursorX,cursorY) end
+if not okay then io.stderr:write("Аркада: "..tostring(reason).."\n") end
